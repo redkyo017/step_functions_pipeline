@@ -1,0 +1,127 @@
+service: leads-pipeline
+frameworkVersion: '4'
+
+provider:
+  name: aws
+  runtime: go1.x
+  region: us-east-1
+  iam: # IAM roles for the provider
+    role:
+      statements:
+        - Effect: "Allow"
+          Action:
+            - "s3:GetObject"
+            - "s3:PutObject"
+            - "s3:ListBucket"
+          Resource:
+            - "arn:aws:s3:::raw-leads-bucket/*"
+            - "arn:aws:s3:::processed-leads-bucket/*"
+            - "arn:aws:s3:::raw-leads-bucket"
+            - "arn:aws:s3:::processed-leads-bucket"
+        - Effect: "Allow"
+          Action:
+            - "dynamodb:GetItem"
+            - "dynamodb:PutItem"
+            - "dynamodb:UpdateItem"
+            - "dynamodb:DeleteItem"
+            - "dynamodb:Query"
+            - "dynamodb:Scan"
+          Resource: "arn:aws:dynamodb:${aws:region}:${aws:accountId}:table/LeadsDeduplicationTable"
+        - Effect: "Allow"
+          Action:
+            - "states:StartExecution"
+          Resource: "arn:aws:states:${aws:region}:${aws:accountId}:stateMachine:LeadsPipelineStateMachine"
+
+package:
+  individually: true
+
+resources:
+  Resources:
+    RawLeadsBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: raw-leads-bucket-${sls:stage}
+    ProcessedLeadsBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: processed-leads-bucket-${sls:stage}
+    LeadsDeduplicationTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: LeadsDeduplicationTable-${sls:stage}
+        AttributeDefinitions:
+          - AttributeName: email
+            AttributeType: S
+        KeySchema:
+          - AttributeName: email
+            KeyType: HASH
+        BillingMode: PAY_PER_REQUEST
+
+
+functions:
+  prepare-batches:
+    handler: bin/prepare-batches
+    events:
+      - http:
+          path: /process-csv
+          method: post
+          private: true
+  standardize-contacts:
+    handler: bin/standardize-contacts
+    environment:
+      OPENAI_API_KEY: ${env:OPENAI_API_KEY}
+  deduplicate-contacts:
+    handler: bin/deduplicate-contacts
+    environment:
+      DYNAMODB_TABLE_NAME: ${self:resources.Resources.LeadsDeduplicationTable.Properties.TableName}
+  generate-csv:
+    handler: bin/generate-csv
+    environment:
+      PROCESSED_LEADS_BUCKET_NAME: ${self:resources.Resources.ProcessedLeadsBucket.Properties.BucketName}
+
+# The following section is a placeholder for the Step Functions definition
+# and will be filled out in a later step.
+stepFunctions:
+  stateMachines:
+    LeadsPipeline:
+      name: LeadsPipelineStateMachine-${sls:stage}
+      definition:
+        Comment: "A pipeline to process lead contact CSV files."
+        StartAt: PrepareBatches
+        States:
+          PrepareBatches:
+            Type: Task
+            Resource: arn:aws:lambda:${aws:region}:${aws:accountId}:function:leads-pipeline-${sls:stage}-prepare-batches
+            ResultPath: "$.batches"
+            Next: ProcessBatches
+
+          ProcessBatches:
+            Type: Map
+            InputPath: "$.batches"
+            ItemsPath: "$.batches"
+            MaxConcurrency: 10 # Adjust based on desired parallelism and Lambda concurrency limits
+            Iterator:
+              StartAt: StandardizeContacts
+              States:
+                StandardizeContacts:
+                  Type: Task
+                  Resource: arn:aws:lambda:${aws:region}:${aws:accountId}:function:leads-pipeline-${sls:stage}-standardize-contacts
+                  ResultPath: "$.standardizedContacts"
+                  Next: DeduplicateContacts
+
+                DeduplicateContacts:
+                  Type: Task
+                  Resource: arn:aws:lambda:${aws:region}:${aws:accountId}:function:leads-pipeline-${sls:stage}-deduplicate-contacts
+                  ResultPath: "$.deduplicatedContacts"
+                  End: true
+            ResultPath: "$.processedBatchesResults"
+            Next: GenerateFinalCSV
+
+          GenerateFinalCSV:
+            Type: Task
+            Resource: arn:aws:lambda:${aws:region}:${aws:accountId}:function:leads-pipeline-${sls:stage}-generate-csv
+            InputPath: "$.processedBatchesResults"
+            End: true
+
+plugins:
+  - serverless-step-functions

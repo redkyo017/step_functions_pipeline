@@ -1,0 +1,23 @@
+# Binaries for functions
+bin/
+
+# Go modules
+go.sum
+vendor/
+
+# Serverless artifacts
+.serverless/
+.webpack/
+
+# Environment variables
+.env
+
+# IDE files
+.idea/
+.vscode/
+
+# OS generated files
+.DS_Store
+thumbs.db
+
+.serverless
